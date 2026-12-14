@@ -16,6 +16,9 @@ use std::time::{Duration, Instant};
 pub struct MpvApp {
     /// URL o archivo que se está editando.
     url: String,
+    search_query: String,
+    search_results: Vec<core_logic::search::SearchResult>,
+    search_receiver: Option<Receiver<Result<Vec<core_logic::search::SearchResult>, String>>>,
     /// Modo seleccionado para la próxima reproducción.
     mode: PlaybackMode,
     /// Texto de estado mostrado al usuario.
@@ -62,6 +65,9 @@ impl MpvApp {
         });
         Self {
             url: String::new(),
+            search_query: String::new(),
+            search_results: Vec::new(),
+            search_receiver: None,
             mode: PlaybackMode::Audio,
             status: "Buscando MPV...".to_owned(),
             mpv_path: None,
@@ -77,6 +83,49 @@ impl MpvApp {
             download_receiver: None,
             download_active: false,
             child: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn start_search(&mut self) {
+        let target = match core_logic::search::search_target(&self.search_query) {
+            Ok(target) => target,
+            Err(error) => {
+                self.status = error;
+                return;
+            }
+        };
+        let Some(tools) = &self.tools else {
+            self.status = "yt-dlp todavia no esta listo".to_owned();
+            return;
+        };
+        self.search_results.clear();
+        self.search_receiver = Some(downloads::search_youtube(tools, target));
+        self.status = "Buscando en YouTube...".to_owned();
+    }
+
+    fn poll_search(&mut self) {
+        let Some(receiver) = &self.search_receiver else {
+            return;
+        };
+        match receiver.try_recv() {
+            Ok(Ok(results)) => {
+                self.status = if results.is_empty() {
+                    "Sin resultados".to_owned()
+                } else {
+                    format!("{} resultados", results.len())
+                };
+                self.search_results = results;
+                self.search_receiver = None;
+            }
+            Ok(Err(error)) => {
+                self.status = format!("Busqueda fallida: {error}");
+                self.search_receiver = None;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.status = "La busqueda termino inesperadamente".to_owned();
+                self.search_receiver = None;
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
         }
     }
 
@@ -415,6 +464,7 @@ impl eframe::App for MpvApp {
         self.poll_logs();
         self.poll_process();
         self.poll_download();
+        self.poll_search();
         self.poll_playback_info();
         let keys = context.input(|input| {
             (
@@ -426,74 +476,126 @@ impl eframe::App for MpvApp {
                 input.key_pressed(egui::Key::ArrowLeft),
             )
         });
-        match keys {
-            (true, _, _, _, _, _) => self.play(),
-            (_, true, _, _, _, _) => self.toggle_pause(),
-            (_, _, true, _, _, _) => self.adjust_volume(5),
-            (_, _, _, true, _, _) => self.adjust_volume(-5),
-            (_, _, _, _, true, _) => self.seek(5),
-            (_, _, _, _, _, true) => self.seek(-5),
+        match (context.wants_keyboard_input(), keys) {
+            (false, (true, _, _, _, _, _)) => self.play(),
+            (false, (_, true, _, _, _, _)) => self.toggle_pause(),
+            (false, (_, _, true, _, _, _)) => self.adjust_volume(5),
+            (false, (_, _, _, true, _, _)) => self.adjust_volume(-5),
+            (false, (_, _, _, _, true, _)) => self.seek(5),
+            (false, (_, _, _, _, _, true)) => self.seek(-5),
             _ => {}
         }
         context.request_repaint_after(Duration::from_millis(250));
         egui::CentralPanel::default().show(context, |ui| {
-            ui.set_max_width(560.0);
-            ui.heading("VisualRustMPV");
-            ui.label("Wrapper minimalista para MPV");
-            ui.add_space(12.0);
-            ui.label("URL, archivo o stream");
-            ui.add(egui::TextEdit::singleline(&mut self.url).hint_text("https://..."));
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.label("Modo:");
-                ui.selectable_value(&mut self.mode, PlaybackMode::Video, "Video");
-                ui.selectable_value(&mut self.mode, PlaybackMode::Audio, "Solo Audio");
-            });
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.button("Play").clicked() {
-                    self.play();
-                }
-                if ui.button("Pausa/Reanudar").clicked() {
-                    self.toggle_pause();
-                }
-            });
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(
-                        !self.download_active,
-                        egui::Button::new("Descargar MP4 720p"),
-                    )
-                    .clicked()
-                {
-                    self.start_download(false);
-                }
-                if ui
-                    .add_enabled(
-                        !self.download_active,
-                        egui::Button::new("Descargar MP3 320k"),
-                    )
-                    .clicked()
-                {
-                    self.start_download(true);
-                }
-            });
-            ui.add_space(12.0);
-            ui.separator();
-            ui.label(format!("Estado: {}", self.status));
-            self.draw_playback_info(ui);
-            ui.small("Enter: reproducir | Espacio: pausa | ↑/↓: volumen | ←/→: avanzar");
-            self.draw_playlist(ui);
-            ui.separator();
-            ui.label("Registro de MPV");
             egui::ScrollArea::vertical()
-                .id_salt("mpv-log-scroll")
-                .max_height(280.0)
-                .stick_to_bottom(true)
+                .id_salt("desktop-content")
                 .show(ui, |ui| {
-                    for line in &self.logs {
-                        ui.monospace(line);
-                    }
+                    ui.set_max_width(560.0);
+                    ui.heading("VisualRustMPV");
+                    ui.label("Wrapper minimalista para MPV");
+                    ui.horizontal(|ui| {
+                        let input = ui.add(
+                            egui::TextEdit::singleline(&mut self.search_query)
+                                .hint_text("Buscar en YouTube"),
+                        );
+                        if input.changed() {
+                            self.search_receiver = None;
+                            self.search_results.clear();
+                        }
+                        let enter = input.lost_focus()
+                            && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                        if ui
+                            .add_enabled(
+                                self.search_receiver.is_none(),
+                                egui::Button::new("Buscar"),
+                            )
+                            .clicked()
+                            || (enter && self.search_receiver.is_none())
+                        {
+                            self.start_search();
+                        }
+                    });
+                    egui::ScrollArea::vertical()
+                        .id_salt("search-results")
+                        .max_height(130.0)
+                        .show(ui, |ui| {
+                            let mut selected = None;
+                            for result in &self.search_results {
+                                let label = if result.channel.is_empty() {
+                                    result.title.clone()
+                                } else {
+                                    format!("{}\n{}", result.title, result.channel)
+                                };
+                                if ui
+                                    .add_sized(
+                                        [ui.available_width(), 0.0],
+                                        egui::Button::new(label).wrap(),
+                                    )
+                                    .clicked()
+                                {
+                                    selected = Some(result.url.clone());
+                                }
+                            }
+                            if let Some(url) = selected {
+                                self.url = url;
+                                self.play();
+                            }
+                        });
+                    ui.add_space(12.0);
+                    ui.label("URL, archivo o stream");
+                    ui.add(egui::TextEdit::singleline(&mut self.url).hint_text("https://..."));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Modo:");
+                        ui.selectable_value(&mut self.mode, PlaybackMode::Video, "Video");
+                        ui.selectable_value(&mut self.mode, PlaybackMode::Audio, "Solo Audio");
+                    });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Play").clicked() {
+                            self.play();
+                        }
+                        if ui.button("Pausa/Reanudar").clicked() {
+                            self.toggle_pause();
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                !self.download_active,
+                                egui::Button::new("Descargar MP4 720p"),
+                            )
+                            .clicked()
+                        {
+                            self.start_download(false);
+                        }
+                        if ui
+                            .add_enabled(
+                                !self.download_active,
+                                egui::Button::new("Descargar MP3 320k"),
+                            )
+                            .clicked()
+                        {
+                            self.start_download(true);
+                        }
+                    });
+                    ui.add_space(12.0);
+                    ui.separator();
+                    ui.label(format!("Estado: {}", self.status));
+                    self.draw_playback_info(ui);
+                    ui.small("Enter: reproducir | Espacio: pausa | ↑/↓: volumen | ←/→: avanzar");
+                    self.draw_playlist(ui);
+                    ui.separator();
+                    ui.label("Registro de MPV");
+                    egui::ScrollArea::vertical()
+                        .id_salt("mpv-log-scroll")
+                        .max_height(280.0)
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            for line in &self.logs {
+                                ui.monospace(line);
+                            }
+                        });
                 });
         });
     }

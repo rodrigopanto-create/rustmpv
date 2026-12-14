@@ -98,6 +98,27 @@ pub fn extract_stream_url(
     submit(input, audio_only, None, None, session)
 }
 
+pub fn search_youtube(
+    input: &str,
+) -> Result<Receiver<Result<Vec<core_logic::search::SearchResult>, String>>, String> {
+    let (reply, receiver) = mpsc::channel();
+    let (unused_reply, _) = mpsc::channel();
+    worker()?
+        .jobs
+        .send(Job {
+            input: input.to_owned(),
+            audio_only: false,
+            generation: GENERATION.load(Ordering::Acquire),
+            wanted: None,
+            playback_retry: None,
+            session: false,
+            reply: unused_reply,
+            search_reply: Some(reply),
+        })
+        .map_err(|_| "El worker de Python ya no esta disponible".to_owned())?;
+    Ok(receiver)
+}
+
 pub fn retry_playback(
     input: &str,
     audio_only: bool,
@@ -142,6 +163,7 @@ fn submit(
             playback_retry,
             session,
             reply,
+            search_reply: None,
         })
         .map_err(|_| "El worker de Python ya no esta disponible".to_owned())?;
     Ok(receiver)
@@ -163,6 +185,7 @@ struct Job {
     playback_retry: Option<bool>,
     session: bool,
     reply: Sender<Result<MediaInfo, String>>,
+    search_reply: Option<Sender<Result<Vec<core_logic::search::SearchResult>, String>>>,
 }
 
 struct Worker {
@@ -458,6 +481,34 @@ fn spawn_worker() -> Result<Worker, String> {
                         .is_some_and(|wanted| wanted.upgrade().is_none())
                 {
                     log::info!("Precarga descartada antes de empezar");
+                    continue;
+                }
+                if let Some(reply) = job.search_reply {
+                    let result = vm
+                        .attach_current_thread(|env| {
+                            let result = (|| {
+                                let input = JObject::from(env.new_string(&job.input)?);
+                                let value = env
+                                    .call_static_method(
+                                        &class,
+                                        jni_str!("searchYouTube"),
+                                        jni_sig!("(Ljava/lang/String;)Ljava/lang/String;"),
+                                        &[JValue::Object(&input)],
+                                    )?
+                                    .l()?;
+                                if value.is_null() {
+                                    return Err(jni::errors::Error::NullPtr("searchYouTube"));
+                                }
+                                let value = unsafe { JString::from_raw(env, value.into_raw()) };
+                                Ok(value.to_string())
+                            })();
+                            result.map_err(|error| java_error(env, error))
+                        })
+                        .map_err(|error: BridgeError| format!("Chaquopy/yt-dlp: {}", error.0))
+                        .and_then(|json| core_logic::search::parse_results(&json));
+                    if job.generation == GENERATION.load(Ordering::Acquire) {
+                        let _ = reply.send(result);
+                    }
                     continue;
                 }
                 let started = std::time::Instant::now();

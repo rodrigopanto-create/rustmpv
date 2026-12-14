@@ -284,6 +284,11 @@ public final class MainActivity extends NativeActivity {
     public static native void reportMediaExtractionProgress(long generation, String message);
     public static native void reportMediaExtractionItem(long generation, String media);
 
+    public static String searchYouTube(String target) {
+        return Python.getInstance().getModule("yt_dlp_runner").callAttr(
+                "search_youtube", target, quickJsPath(), ytDlpCacheDir()).toString();
+    }
+
     public static String extractMediaCancellable(String url, boolean audioOnly,
             boolean cookiesOnly, boolean refresh, long generation) {
         try {

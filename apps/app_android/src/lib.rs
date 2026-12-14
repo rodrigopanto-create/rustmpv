@@ -102,6 +102,14 @@ fn append_stream(context: usize, stream_url: &str, mode: PlaybackMode) -> Result
 struct AndroidAppState {
     android_app: winit::platform::android::activity::AndroidApp,
     url: String,
+    #[cfg(feature = "chaquopy")]
+    search_query: String,
+    #[cfg(feature = "chaquopy")]
+    search_results: Vec<core_logic::search::SearchResult>,
+    #[cfg(feature = "chaquopy")]
+    search_receiver: Option<Receiver<Result<Vec<core_logic::search::SearchResult>, String>>>,
+    #[cfg(feature = "chaquopy")]
+    search_status: String,
     mode: PlaybackMode,
     status: String,
     #[cfg(feature = "chaquopy")]
@@ -295,6 +303,14 @@ impl AndroidAppState {
         Self {
             android_app,
             url: String::new(),
+            #[cfg(feature = "chaquopy")]
+            search_query: String::new(),
+            #[cfg(feature = "chaquopy")]
+            search_results: Vec::new(),
+            #[cfg(feature = "chaquopy")]
+            search_receiver: None,
+            #[cfg(feature = "chaquopy")]
+            search_status: String::new(),
             mode: PlaybackMode::Audio,
             status,
             #[cfg(feature = "chaquopy")]
@@ -454,6 +470,8 @@ impl eframe::App for AndroidAppState {
             }
         }
         self.poll_stream();
+        #[cfg(feature = "chaquopy")]
+        self.poll_search(context);
         self.poll_download();
         #[cfg(feature = "chaquopy")]
         {
@@ -702,6 +720,8 @@ impl AndroidAppState {
             ui.set_min_width(ui.available_width());
             terminal::section(ui, "01", "FUENTE");
             ui.scope(|ui| {
+                #[cfg(feature = "chaquopy")]
+                self.draw_search(ui);
                 ui.horizontal(|ui| {
                     let url_edit = terminal::source_input(ui, &mut self.url);
                     if ui
@@ -729,6 +749,91 @@ impl AndroidAppState {
                     .color(terminal::MUTED),
             );
         });
+    }
+
+    #[cfg(feature = "chaquopy")]
+    fn poll_search(&mut self, context: &egui::Context) {
+        let Some(receiver) = &self.search_receiver else {
+            return;
+        };
+        match receiver.try_recv() {
+            Ok(Ok(results)) => {
+                self.search_status = if results.is_empty() {
+                    "Sin resultados".to_owned()
+                } else {
+                    format!("{} resultados", results.len())
+                };
+                self.search_results = results;
+                self.search_receiver = None;
+            }
+            Ok(Err(error)) => {
+                self.search_status = format!("Busqueda fallida: {error}");
+                self.search_receiver = None;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.search_status = "Busqueda cancelada o interrumpida".to_owned();
+                self.search_receiver = None;
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                context.request_repaint_after(std::time::Duration::from_millis(250));
+            }
+        }
+    }
+
+    #[cfg(feature = "chaquopy")]
+    fn draw_search(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - 78.0 - ui.spacing().item_spacing.x).max(1.0);
+            let input = ui.add_sized(
+                [width, 34.0],
+                egui::TextEdit::singleline(&mut self.search_query).hint_text("Buscar en YouTube"),
+            );
+            if input.changed() {
+                self.search_receiver = None;
+                self.search_results.clear();
+                self.search_status.clear();
+            }
+            let enter = input.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            if ui
+                .add_enabled(self.search_receiver.is_none(), egui::Button::new("BUSCAR"))
+                .clicked()
+                || (enter && self.search_receiver.is_none())
+            {
+                match core_logic::search::search_target(&self.search_query)
+                    .and_then(|target| chaquopy::search_youtube(&target))
+                {
+                    Ok(receiver) => {
+                        self.search_results.clear();
+                        self.search_receiver = Some(receiver);
+                        self.search_status = "Buscando en YouTube...".to_owned();
+                    }
+                    Err(error) => self.search_status = error,
+                }
+            }
+        });
+        if !self.search_status.is_empty() {
+            ui.small(&self.search_status);
+        }
+        let mut selected = None;
+        egui::ScrollArea::vertical()
+            .id_salt("youtube-search-results")
+            .max_height(190.0)
+            .show(ui, |ui| {
+                for result in &self.search_results {
+                    let label = if result.channel.is_empty() {
+                        result.title.clone()
+                    } else {
+                        format!("{}\n{}", result.title, result.channel)
+                    };
+                    if ui.add(egui::Button::new(label).wrap()).clicked() {
+                        selected = Some(result.url.clone());
+                    }
+                }
+            });
+        if let Some(url) = selected {
+            self.url = url;
+            self.resolve_and_play();
+        }
     }
 
     fn draw_player_status(

@@ -295,6 +295,24 @@ def _options(
     return options
 
 
+def search_youtube(target: str, runtime_path: str, cache_dir: str | None) -> str:
+    options = _options(True, runtime_path, cache_dir, youtube=False)
+    options.update(extract_flat=True, lazy_playlist=True, ignoreerrors=False)
+    downloader = YoutubeDL(options)
+    try:
+        info = downloader.extract_info(target, download=False)
+        if not isinstance(info, dict) or info.get("entries") is None:
+            raise RuntimeError("yt-dlp no devolvio resultados de busqueda validos")
+        entries = []
+        for entry in islice(info["entries"], 10):
+            if isinstance(entry, dict):
+                entries.append({key: entry.get(key) for key in (
+                    "id", "title", "channel", "uploader", "duration")})
+        return json.dumps({"entries": entries})
+    finally:
+        downloader.close()
+
+
 def _downloader(
     audio_only: bool,
     runtime_path: str,

@@ -75,6 +75,11 @@ shows `yt-dlp precargado en N s` (about 2 s on the API 31 test phone). Play then
 queues a job on a channel; jobs run serially and reply on a per-request channel,
 so the UI never blocks and Stop still discards a pending result.
 
+The source panel also searches YouTube through this worker. It requests up to
+ten flat yt-dlp results without resolving every video; selecting a result starts
+normal playback in the selected audio or video mode. Search failures are shown
+in the panel, and searches use anonymous access.
+
 Measured on device, about 29 of the ~33 s per extraction were QuickJS
 preprocessing the ~2.5 MB YouTube player, repeated on every call because
 yt-dlp-ejs disables its preprocessed-player cache upstream (large files, no

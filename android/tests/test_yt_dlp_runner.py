@@ -50,6 +50,24 @@ class RunnerTests(unittest.TestCase):
     def media(self, url, audio_only, cache_dir=None):
         return json.loads(self.runner.extract_media(url, audio_only, self.runtime_path, cache_dir))
 
+    def test_search_returns_flat_results_and_closes_downloader(self):
+        self.downloader.extract_info.return_value = {"entries": iter([
+            {"id": "abcdefghijk", "title": "Video", "uploader": "Canal", "duration": 45},
+            None,
+        ])}
+        result = json.loads(self.runner.search_youtube("ytsearch10:test", self.runtime_path, None))
+        self.assertEqual(result["entries"][0]["id"], "abcdefghijk")
+        self.assertEqual(len(result["entries"]), 1)
+        self.assertTrue(self.factory.call_args.args[0]["extract_flat"])
+        self.downloader.extract_info.assert_called_once_with("ytsearch10:test", download=False)
+        self.downloader.close.assert_called_once()
+
+    def test_search_closes_downloader_on_error(self):
+        self.downloader.extract_info.side_effect = RuntimeError("network error")
+        with self.assertRaisesRegex(RuntimeError, "network error"):
+            self.runner.search_youtube("ytsearch10:test", self.runtime_path, None)
+        self.downloader.close.assert_called_once()
+
     def test_audio_and_video_formats_and_network_limits(self):
         for audio_only, expected in [
             (True, "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best"),

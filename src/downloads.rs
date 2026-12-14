@@ -29,6 +29,41 @@ pub struct DownloadTools {
 /// Resultado textual que recibe la GUI cuando termina una descarga.
 pub type DownloadResult = Result<String, String>;
 
+#[cfg(not(target_os = "android"))]
+pub fn search_youtube(
+    tools: &DownloadTools,
+    target: String,
+) -> mpsc::Receiver<Result<Vec<core_logic::search::SearchResult>, String>> {
+    let executable = tools.ytdlp.clone();
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let result = Command::new(executable)
+            .args([
+                "--ignore-config",
+                "--flat-playlist",
+                "--dump-single-json",
+                "--skip-download",
+                "--no-warnings",
+                "--",
+            ])
+            .arg(target)
+            .output()
+            .map_err(|error| format!("No se pudo iniciar yt-dlp: {error}"))
+            .and_then(|output| {
+                if !output.status.success() {
+                    return Err(format!(
+                        "yt-dlp: {}",
+                        String::from_utf8_lossy(&output.stderr).trim()
+                    ));
+                }
+                let json = String::from_utf8(output.stdout).map_err(|error| error.to_string())?;
+                core_logic::search::parse_results(&json)
+            });
+        let _ = sender.send(result);
+    });
+    receiver
+}
+
 /// Busca, descarga o extrae las dos herramientas necesarias.
 #[cfg(target_os = "android")]
 pub fn locate_or_install() -> Result<DownloadTools, String> {
